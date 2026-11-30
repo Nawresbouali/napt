@@ -84,6 +84,8 @@ def launch_scan(data: LaunchScanRequest, db: Session = Depends(get_db), user=Dep
     if not valid_target(data.target):
         raise HTTPException(status_code=400, detail="Cible invalide : adresse IP ou nom de domaine attendu.")
 
+    actor_username = user.username
+    exploit_allowed = (user.role == "admin") and bool(getattr(data, "confirm_exploit", False))
     scan_id = str(uuid.uuid4())
     scan = Scan(id=scan_id, target=data.target, target_type=data.target_type,
                 status="running", started_by_id=user.id)
@@ -263,7 +265,22 @@ def launch_scan(data: LaunchScanRequest, db: Session = Depends(get_db), user=Dep
 
             # AGENT 4: EXPLOITATION (METASPLOIT - CHAQUE CVE detectee - reproche #2)
             emit_event(sid, "agent_start", "exploitation", {"label": "Exploitation"})
-            if findings:
+            if findings and not exploit_allowed:
+                # NAPT_EXPLOIT_GATE (reserve #3)
+                emit_event(sid, "agent_output", "exploitation",
+                    output="Exploitation NON lancee : necessite le role administrateur et une confirmation explicite.")
+                for f in findings:
+                    f["exploited"] = False
+                    f["module"] = None
+                emit_event(sid, "agent_result", "exploitation", {
+                    "module": None, "target": host, "success": False,
+                    "exploited_count": 0, "total": len(findings),
+                    "details": [{"cve_id": f["cve_id"], "module": None, "success": False} for f in findings],
+                    "output": "Exploitation non confirmee par un administrateur.",
+                })
+            elif findings:
+                log(db2, "exploitation_launched", actor_username,
+                    f"Target {host} - {len(findings)} CVE(s): " + ", ".join(f["cve_id"] for f in findings))
                 from msf_modules import get_msf_module, get_msf_payload
                 import socket as _sock, select as _select, time as _time
                 try:
@@ -289,7 +306,7 @@ def launch_scan(data: LaunchScanRequest, db: Session = Depends(get_db), user=Dep
                     _pl = get_msf_payload(_cve)
                     msf_cmd = f"use {msf_module}; set RHOSTS {host}; set RPORT {_rport}; set LHOST {_lhost}; {('set PAYLOAD ' + _pl + '; ') if _pl else ''}set VERBOSE true; run -z; exit -y"
                     try:
-                        msf_proc = subprocess.Popen(["msfconsole", "-q", "-x", msf_cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                        msf_proc = subprocess.Popen(["sudo", "-H", "-u", "napt_msf", "--", "msfconsole", "-q", "-x", msf_cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                         msf_lines = []
                         msf_deadline = _time.time() + 180
                         while _time.time() < msf_deadline:

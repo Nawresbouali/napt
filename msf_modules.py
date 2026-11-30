@@ -1,4 +1,6 @@
 # Mapping deterministe CVE -> module Metasploit (exploitation fiable, reproche #2)
+import re
+
 CVE_TO_MSF = {
     "CVE-2017-7494": {"module": "exploit/linux/samba/is_known_pipename", "rport": 445},
     "CVE-2014-6271": {"module": "exploit/multi/http/apache_mod_cgi_bash_env_exec", "rport": 80},
@@ -22,17 +24,56 @@ CVE_TO_MSF = {
 }
 
 
+# ===========================================================================
+# NAPT_MSF_VALIDATE — Reserve de securite #1 (injection de commandes)
+# ---------------------------------------------------------------------------
+# Quand une CVE n'est pas dans la table ci-dessus, le module vient du LLM.
+# Le prompt est en partie alimente par la banniere du service scanne : une
+# fausse cible pourrait donc faire renvoyer au LLM un texte piege du type
+#   "exploit/multi/handler; set payload ...; <commande malveillante>"
+# qui, envoye tel quel a notre VRAI msfconsole, s'executerait sur l'auditeur.
+#
+# Regle : on n'accepte JAMAIS de texte libre. Un module valide est uniquement
+# un chemin Metasploit compose de [a-z0-9_] et de '/', avec au moins 2
+# segments apres le prefixe (ex: exploit/linux/samba/is_known_pipename).
+# Tout espace, ';', '`', '|', '&', '$', retour-ligne... fait echouer la regex
+# -> le module est refuse et aucune exploitation n'est lancee.
+# ===========================================================================
+_MODULE_RE = re.compile(r"^(exploit|auxiliary)/[a-z0-9_]+(?:/[a-z0-9_]+)+$")
+
+
+def is_safe_module(module: str) -> bool:
+    """True seulement si 'module' est un chemin de module Metasploit sur et plausible.
+    Rejette tout texte libre ou caractere de shell (anti-injection)."""
+    if not module or len(module) > 120:
+        return False
+    return _MODULE_RE.match(module) is not None
+
+
 def get_msf_module(cve_id, llm_call=None, context=""):
-    """Choisit le module Metasploit : 1) mapping fiable, 2) sinon suggestion LLM validee."""
+    """Choisit le module Metasploit : 1) mapping fiable, 2) sinon suggestion LLM VALIDEE.
+    Retourne (module, rport, source) ou source vaut 'mapping' | 'llm' | 'rejected' | 'none'."""
     if cve_id in CVE_TO_MSF:
         return CVE_TO_MSF[cve_id]["module"], CVE_TO_MSF[cve_id].get("rport"), "mapping"
+
     if llm_call:
         raw = llm_call(
             "You are a Metasploit expert. Reply with ONLY the module path, nothing else.",
             f"CVE: {cve_id}. {context}. Give the best Metasploit module path.",
-        ).strip().split("\n")[0].strip().replace("`", "").replace('"', "")
-        if raw.startswith("exploit/") or raw.startswith("auxiliary/"):
+        )
+        # 1) on ne garde que la 1re ligne, sans guillemets ni backticks
+        raw = (raw or "").strip().split("\n")[0].strip()
+        raw = raw.replace("`", "").replace('"', "").replace("'", "").strip()
+        # 2) on ne garde QUE le 1er mot : tout ce qui suit un espace est jete
+        #    (ainsi "exploit/x ; commande" devient "exploit/x", jamais la commande)
+        parts = raw.split()
+        raw = parts[0] if parts else ""
+        # 3) validation stricte contre la forme d'un vrai chemin de module
+        if is_safe_module(raw):
             return raw, None, "llm"
+        # texte libre / suspect -> on REFUSE (pas d'exploitation sur suggestion douteuse)
+        return None, None, "rejected"
+
     return None, None, "none"
 
 

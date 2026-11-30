@@ -1,7 +1,15 @@
 #!/bin/bash
+# NAPT_START_CLEAN — nettoie les anciens processus + le verrou Qdrant avant de demarrer
+# (evite le blocage "Recherche CVE" cause par un backend fantome qui garde la base)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 source venv/bin/activate
+
+echo "=== Nettoyage ==="
+pkill -9 -f "uvicorn main:app" 2>/dev/null && echo "  ancien backend arrete"
+pkill -9 -f "vite" 2>/dev/null && echo "  ancien frontend arrete"
+sleep 1
+rm -f "$SCRIPT_DIR/qdrant_db/.lock" 2>/dev/null && echo "  verrou Qdrant libere"
 
 echo "=== N.A.P.T ==="
 echo "Backend  : http://localhost:8000"

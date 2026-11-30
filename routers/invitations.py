@@ -1,40 +1,25 @@
+# NAPT_INVITE_ROBUST : l'invitation est toujours creee + le lien est renvoye (email best-effort)
 import secrets
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
-from sqlalchemy import Column, Integer, String, Boolean, DateTime
-from database import Base, get_db
+from database import get_db
 from routers.users import require_admin
-from email_utils import send_invitation_email
+from email_utils import send_invitation_email, invite_link
 
 router = APIRouter(prefix="/api/invitations", tags=["invitations"])
 
-# ── Model (ajouter dans models.py) ──────────────────────────────────────────
-# class Invitation(Base):
-#     __tablename__ = "invitations"
-#     id = Column(Integer, primary_key=True, index=True)
-#     email = Column(String, unique=True, index=True)
-#     role = Column(String, default="user")
-#     token = Column(String, unique=True, index=True)
-#     created_at = Column(DateTime, default=datetime.utcnow)
-#     expires_at = Column(DateTime)
-#     used = Column(Boolean, default=False)
-
-
-# ── Routes ───────────────────────────────────────────────────────────────────
 
 @router.post("")
 def create_invitation(data: dict, db: Session = Depends(get_db), admin=Depends(require_admin)):
-    """Admin crée une invitation → envoie email"""
+    """Admin crée une invitation. L'email est envoyé si possible, sinon le lien est renvoyé pour partage manuel."""
     from models import Invitation
 
     email = data.get("email")
     role = data.get("role", "user")
-
     if not email:
         raise HTTPException(400, "Email requis")
 
-    # Supprimer ancienne invitation si existe
     old = db.query(Invitation).filter(Invitation.email == email).first()
     if old:
         db.delete(old)
@@ -51,21 +36,27 @@ def create_invitation(data: dict, db: Session = Depends(get_db), admin=Depends(r
     db.add(inv)
     db.commit()
 
+    link = invite_link(token)
+    email_sent = False
+    email_err = ""
     try:
         send_invitation_email(email, token, role)
-        return {"success": True, "message": f"Invitation envoyée à {email}"}
+        email_sent = True
     except Exception as e:
-        # Supprimer l'invitation si l'email échoue
-        db.delete(inv)
-        db.commit()
-        raise HTTPException(500, f"Erreur envoi email: {str(e)}")
+        email_err = str(e)
+
+    if email_sent:
+        message = f"Invitation envoyée par email à {email}"
+    else:
+        message = f"Invitation créée. Email non envoyé ({email_err}). Copiez le lien ci-dessous et envoyez-le manuellement."
+
+    return {"success": True, "email_sent": email_sent, "message": message, "link": link, "token": token}
 
 
 @router.get("/{token}")
 def validate_token(token: str, db: Session = Depends(get_db)):
     """Vérifie que le token est valide"""
     from models import Invitation
-
     inv = db.query(Invitation).filter(Invitation.token == token).first()
     if not inv:
         raise HTTPException(404, "Invitation invalide")
@@ -73,7 +64,6 @@ def validate_token(token: str, db: Session = Depends(get_db)):
         raise HTTPException(400, "Invitation déjà utilisée")
     if datetime.utcnow() > inv.expires_at:
         raise HTTPException(400, "Invitation expirée")
-
     return {"email": inv.email, "role": inv.role}
 
 
@@ -93,17 +83,13 @@ def accept_invitation(token: str, data: dict, db: Session = Depends(get_db)):
 
     username = data.get("username", "").strip()
     password = data.get("password", "")
-
     if not username or not password:
         raise HTTPException(400, "Username et mot de passe requis")
     if len(password) < 6:
         raise HTTPException(400, "Mot de passe trop court (min 6 caractères)")
-
-    # Vérifier que username est unique
     if db.query(User).filter(User.username == username).first():
         raise HTTPException(400, "Ce nom d'utilisateur est déjà pris")
 
-    
     user = User(
         username=username,
         email=inv.email,
@@ -112,8 +98,6 @@ def accept_invitation(token: str, data: dict, db: Session = Depends(get_db)):
         status="active"
     )
     db.add(user)
-
     inv.used = True
     db.commit()
-
     return {"success": True, "message": "Compte créé avec succès"}

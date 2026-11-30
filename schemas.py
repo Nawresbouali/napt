@@ -32,6 +32,7 @@ class UpdateUserStatus(BaseModel):
 
 # ── Scan ──────────────────────────────────────────────────────
 class LaunchScanRequest(BaseModel):
+    confirm_exploit: bool = False
     target: str
     target_type: str = "vm"
 
